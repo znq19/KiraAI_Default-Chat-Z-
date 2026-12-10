@@ -2400,3 +2400,9 @@ class DebouncePlugin(BasePlugin):
     @on.llm_request(priority=-60)
     async def on_media_rec_llm(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
         await self.media_recognizer.on_llm_request(event, req)
+
+    # 低位复核：上面那些重建者跑完后，确认本轮合并通知仍在 user_prompt 里
+    # （无通知的请求零成本直接返回）。-90 低于 KSM/CC/-60，保证最后执行。
+    @on.llm_request(priority=-90)
+    async def ensure_enhance_notice(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
+        self.enhance.ensure_notice(req)
