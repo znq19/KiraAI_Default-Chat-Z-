@@ -17,7 +17,8 @@ SUITES = ["test_logger_level_guard.py", "test_guard_await.py", "test_guard_known
           "test_media_fixes.py", "test_debounce_arrival_race.py",
           "test_forward_raw.py", "test_ignore_all_config.py",
           "test_jev_decisions.py", "test_jev_ga_upgrade.py",
-          "test_guard_sticker_bypass.py", "test_rc1_compat.py", "test_mute_notice_perception.py", "test_poke_actor.py"]
+          "test_guard_sticker_bypass.py", "test_rc1_compat.py", "test_mute_notice_perception.py", "test_poke_actor.py",
+          "test_notice_injection_contract.py"]
 
 rc = 0
 for suite in SUITES:
