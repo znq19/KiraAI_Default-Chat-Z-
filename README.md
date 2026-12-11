@@ -1,4 +1,4 @@
-# KiraAI_Default-Chat-Z- 默认消息处理插件优化版 v1.11.7
+# KiraAI_Default-Chat-Z- 默认消息处理插件优化版 v1.11.8
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_Default-Chat-Z-)
 
@@ -33,6 +33,18 @@
 
 <details>
 <summary>更新日志</summary>
+
+### v1.11.8
+
+- **共享模块对齐 S 版：`queue_merge` 的 supported_elements 取值改为双入口**
+  - 背景：S 版 2.8.9 修掉了一个 3.x 缺陷 —— `adapter_supported_elements()` 是同步函数，却直接调用 3.x 全线为 `async def` 的 `IMCapability.get_message_metadata()`，拿到永不 await 的协程（`RuntimeWarning: coroutine ... was never awaited` + 对象泄漏），`supported_elements` 也必然取不到值。
+  - 本版影响面：Z 版**没有主动私聊/定时任务**，此函数在本仓库无任何调用点，因此此前既不告警也不影响功能（纯潜在隐患）。
+  - 本次处理：把 S 版修好的 `queue_merge.py` **原样同步**过来，保持两个插件共享模块逐字节一致，降低后续维护与对照成本。
+    - `adapter_supported_elements()`（同步）：绝不调用协程方法；同步形态的元数据接口照旧调用，协程形态改读能力对象上的 `_supported_elements`，再退 `message_types`、`fallback`。
+    - `adapter_supported_elements_async()`（新增）：先走同步路径，两者都缺时才 `await` 元数据协程（`inspect.isawaitable` 兼容同步返回）。
+  - 不改行为：无调用点 ⇒ 运行路径零变化；不触碰通知注入、chat_env 渲染、工具 schema、消息顺序、落库内容。
+  - 回归：新增 `tests/test_supported_elements.py`（11 项，含 E6 外来能力形态）；`KIRA_CORE` 指向真实核心时覆盖 E1–E3/E6，否则自动 SKIP；2.29.6 / 3.4.2 均通过；全量套件、真实加载器、缓存/边界/链路/昵称/媒体交互/端到端钩子 全部与上一版一致。
+- 版本 1.11.7 → 1.11.8
 
 ### v1.11.7
 
