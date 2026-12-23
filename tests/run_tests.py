@@ -20,7 +20,7 @@ SUITES = ["test_logger_level_guard.py", "test_guard_await.py", "test_guard_known
           "test_guard_sticker_bypass.py", "test_rc1_compat.py", "test_mute_notice_perception.py", "test_poke_actor.py",
           "test_notice_injection_contract.py",
           "test_chat_env_render_contract.py",
-          "test_supported_elements.py"]
+          "test_supported_elements.py", "test_core_352_compat.py", "test_turn_gate.py"]
 
 rc = 0
 for suite in SUITES:

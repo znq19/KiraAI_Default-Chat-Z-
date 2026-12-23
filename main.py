@@ -460,6 +460,7 @@ class DebouncePlugin(BasePlugin):
         self._jev_bg_tasks: set = set()
 
     async def initialize(self):
+        self._ensure_session_deleted_subscription()
         logger.info("[Debounce] enabled (group media/forward/voice control, private unchanged)")
         if self.jev_enabled:
             logger.info(
@@ -564,6 +565,178 @@ class DebouncePlugin(BasePlugin):
                         )
                     except Exception as e:
                         logger.warning(f"[Enhance] 自动停用独立防骚扰插件失败，请手动停用: {e}")
+
+                # ---- 其它「接管消息合并/触发判定」的聊天实现插件（互斥，避免双回复）----
+                # NoriEngine Chat（kira-ai-plugin-noriengine-chat）：完整替代默认聊天，
+                # 自己缓冲/防抖/触发；multi-decision（kira-ai-plugin-multi-decision）：
+                # 接管群聊触发判定与上下文窗口。两者与 S/Z 同时启用会各自处理同一条
+                # 消息 → 双回复/双 LLM 请求，统一自动停用（用户可在 WebUI 再手动启用）。
+                for _alt_lower, _alt_label in (
+                        ("kira-ai-plugin-noriengine-chat", "NoriEngine Chat"),
+                        ("kira-ai-plugin-multi-decision", "多样决策")):
+                    _alt_pid = _loaded.get(_alt_lower)
+                    if not _alt_pid or _alt_pid.lower() == _SELF_PLUGIN_ID.lower():
+                        continue
+                    try:
+                        await _pm.set_plugin_enabled(_alt_pid, False)
+                        logger.warning(
+                            f"[Debounce] 检测到其它聊天实现插件「{_alt_label}」({_alt_pid}) 已加载，"
+                            "本插件已完整接管消息合并与上下文处理，为避免双回复已自动停用该插件"
+                        )
+                    except Exception as e:
+                        logger.warning(f"[Debounce] 自动停用 {_alt_label} 失败，请手动停用: {e}")
+        except Exception:
+            pass
+
+    @on.loaded(priority=Priority.HIGH)
+    async def _recheck_mutual_exclusion(self, *_):
+        """ON_LOADED：所有插件加载完毕后再次执行互斥检查（加载顺序无关）。
+
+        3.x 插件按 os.listdir 逐个 load+initialize：若互斥插件排在后面，initialize
+        时 list_plugins() 还看不到它。这里在所有插件就绪后再检查/停用一次。
+        """
+        try:
+            pm = self.ctx.plugin_mgr
+            if pm is None:
+                return
+            infos = pm.list_plugins() if hasattr(pm, "list_plugins") else []
+            loaded = {str(getattr(i, "plugin_id", "") or "").lower():
+                      str(getattr(i, "plugin_id", "") or "") for i in (infos or [])}
+            for _key in ("default-chat", "kira-ai-plugin-noriengine-chat", "kira-ai-plugin-multi-decision"):
+                _pid = loaded.get(_key.lower())
+                if not _pid or _pid.lower() == _SELF_PLUGIN_ID.lower():
+                    continue
+                try:
+                    en = pm.is_plugin_enabled(_pid)
+                    if asyncio.iscoroutine(en):
+                        en = await en
+                    if not en:
+                        continue
+                    if _key.lower() == "default-chat":
+                        try:
+                            self._migrate_waking_words_from(pm, _pid)
+                        except Exception as e:
+                            logger.warning(f"[Debounce] ON_LOADED 迁移唤醒词失败（跳过）: {e}")
+                    await pm.set_plugin_enabled(_pid, False)
+                    logger.warning(
+                        f"[Debounce] ON_LOADED 互斥检查：已停用重复聊天/防骚扰插件 {_pid}"
+                    )
+                except Exception as e:
+                    logger.warning(f"[Debounce] ON_LOADED 停用 {_pid} 失败: {e}")
+            # anti-harass 单独按关键词匹配（plugin_id 可能带前缀）
+            for _k, _pid in list(loaded.items()):
+                if "anti-harass" not in _k or _pid.lower() == _SELF_PLUGIN_ID.lower():
+                    continue
+                try:
+                    en = pm.is_plugin_enabled(_pid)
+                    if asyncio.iscoroutine(en):
+                        en = await en
+                    if en:
+                        await pm.set_plugin_enabled(_pid, False)
+                        logger.warning(f"[Enhance] ON_LOADED 互斥检查：已停用防骚扰插件 {_pid}")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    async def _restore_default_chat_if_needed(self):
+        """停用/卸载本插件后，若没有任何其它聊天实现处于启用状态，恢复内置 default-chat，
+        避免 3.5.2 下无聊天插件时所有 IM 消息被静默 discard。热重载期间本插件仍启用 → 不恢复。
+        """
+        try:
+            pm = getattr(self.ctx, "plugin_mgr", None)
+            if pm is None:
+                return
+            try:
+                self_en = pm.is_plugin_enabled(_SELF_PLUGIN_ID)
+                if asyncio.iscoroutine(self_en):
+                    self_en = await self_en
+                if self_en:
+                    return                     # 热重载/重新初始化，不是用户停用
+            except Exception:
+                pass
+            infos = pm.list_plugins() if hasattr(pm, "list_plugins") else []
+            loaded = {str(getattr(i, "plugin_id", "") or "").lower():
+                      str(getattr(i, "plugin_id", "") or "") for i in (infos or [])}
+            for key in ("sustained-chat", "default-chat（z）",
+                        "kira-ai-plugin-noriengine-chat", "kira-ai-plugin-multi-decision"):
+                if key.lower() == _SELF_PLUGIN_ID.lower():
+                    continue
+                pid = loaded.get(key.lower())
+                if not pid:
+                    continue
+                try:
+                    en = pm.is_plugin_enabled(pid)
+                    if asyncio.iscoroutine(en):
+                        en = await en
+                    if en:
+                        return                 # 仍有其它聊天插件在接管
+                except Exception:
+                    continue
+            dc = loaded.get("default-chat")
+            if not dc:
+                return
+            try:
+                en = pm.is_plugin_enabled(dc)
+                if asyncio.iscoroutine(en):
+                    en = await en
+                if not en:
+                    await pm.set_plugin_enabled(dc, True)
+                    logger.warning(
+                        "[Debounce] 本插件已停用且无其它聊天插件接管，已自动恢复内置「默认聊天」"
+                    )
+            except Exception as e:
+                logger.warning(f"[Debounce] 恢复内置默认聊天失败: {e}")
+        except Exception:
+            pass
+
+    def _ensure_session_deleted_subscription(self):
+        try:
+            bus = getattr(self.ctx, "event_bus", None)
+            if bus is None or not hasattr(bus, "subscribe"):
+                return
+            if getattr(self, "_session_event_bus", None) is bus:
+                return
+            bus.subscribe("session_deleted", self._on_session_deleted_cleanup)
+            self._session_event_bus = bus
+        except Exception:
+            self._session_event_bus = None
+
+    async def _on_session_deleted_cleanup(self, event):
+        """会话删除时清理本插件 per-sid 状态/任务，避免长跑多会话内存累积。"""
+        try:
+            payload = getattr(event, "payload", {}) or {}
+            sess = payload.get("session") if isinstance(payload, dict) else None
+            sid = str(sess) if sess is not None else ""
+            if not sid:
+                return
+            for _name in ("sustain_tasks", "dm_sustain_tasks", "_watch_tasks"):
+                _m = getattr(self, _name, None)
+                if isinstance(_m, dict):
+                    _t = _m.pop(sid, None)
+                    if _t is not None and not _t.done():
+                        _t.cancel()
+            _t = self.session_tasks.pop(sid, None)
+            if _t is not None and not _t.done():
+                _t.cancel()
+            for _name in (
+                "session_events", "batch_started", "batch_count",
+                "_merge_first_at", "_merge_last_at", "_merge_anchor_uid",
+                "sustain_until", "sustain_count", "sustain_judged", "sustain_stopped",
+                "sustain_hit_ids", "dm_sustain_until", "dm_sustain_count",
+                "dm_sustain_retry_count", "dm_sustain_active",
+                "_watch_gen", "_watch_since", "_watch_events", "_watch_count",
+                "_watch_full", "_watch_reason", "_watch_first_at", "_watch_last_at",
+                "_watch_anchor_uid", "_dm_watch", "_dm_watch_epoch", "_dm_watch_reason",
+                "_muted_until", "_mute_reason", "_ignore_ctx",
+            ):
+                _m = getattr(self, _name, None)
+                if isinstance(_m, dict):
+                    _m.pop(sid, None)
+            try:
+                self.merge_scheduler.gate_clear(sid)
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -630,6 +803,26 @@ class DebouncePlugin(BasePlugin):
             await self.media_recognizer.shutdown()
         except Exception:
             pass
+        try:
+            _bus = getattr(self, "_session_event_bus", None)
+            if _bus is not None:
+                _bus.unsubscribe("session_deleted", self._on_session_deleted_cleanup)
+                self._session_event_bus = None
+        except Exception:
+            pass
+        # 3.5.1+ 轮次闸门：把仍留在缓冲里的积压批次在停用前发出（热重载不丢消息）
+        try:
+            if self.merge_scheduler.gate_enabled:
+                for _sid in self.merge_scheduler.gate_pending_sids():
+                    try:
+                        if self.ctx.message_processor.get_session_buffer_length(_sid) > 0:
+                            self.merge_scheduler.gate_note_flush_pending(_sid)
+                            await self.ctx.flush_session_messages(_sid)
+                    except Exception:
+                        pass
+                self.merge_scheduler.gate_clear_all()
+        except Exception:
+            pass
         for sid, task in list(self.session_tasks.items()):
             if not task.done():
                 task.cancel()
@@ -655,6 +848,7 @@ class DebouncePlugin(BasePlugin):
         self._jev_client = None
         # 关闭聊天增强引擎（await 等待 prune 任务退出）
         await self.enhance.shutdown()
+        await self._restore_default_chat_if_needed()
         logger.debug("[Debounce] All debounce tasks cancelled")
 
     # MP3 码率表（kbps）：MPEG1 Layer III / MPEG2&2.5 Layer III
@@ -774,7 +968,7 @@ class DebouncePlugin(BasePlugin):
         ctx_map.pop(sid, None)
         return sid
 
-    @register.tag(name="wake_extend", description="休眠唤醒后主动续窗。输出 <wake_extend>yes</wake_extend> 延长维持期（受 wake_max_extensions 限制）。")
+    @register.tag(name="wake_extend", description="休眠唤醒后主动续窗。输出 <wake_extend>yes</wake_extend> 延长维持期（受 wake_max_extensions 限制）。", parent=None)
     async def handle_wake_extend(self, value: str, **kwargs) -> list:
         sid = self._consume_ignore_sid()
         if sid is None:
@@ -785,11 +979,11 @@ class DebouncePlugin(BasePlugin):
                 logger.info(f"[Enhance] 主动续窗: {result}")
         return []
 
-    @register.tag(name="poke_ignore", description="屏蔽戳一戳骚扰。输出 <poke_ignore>user|duration:N</poke_ignore> 屏蔽目标用户，<poke_ignore>all|duration:N</poke_ignore> 屏蔽所有用户，<poke_ignore>none</poke_ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。")
+    @register.tag(name="poke_ignore", description="屏蔽戳一戳骚扰。输出 <poke_ignore>user|duration:N</poke_ignore> 屏蔽目标用户，<poke_ignore>all|duration:N</poke_ignore> 屏蔽所有用户，<poke_ignore>none</poke_ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。", parent=None)
     async def handle_poke_ignore(self, value: str, **kwargs) -> list:
         return self._apply_ignore_tag("poke", value)
 
-    @register.tag(name="ignore", description="拉黑用户：屏蔽后该用户/会话的所有消息不再进入（含戳一戳/at/关键词/引用/刷屏）。输出 <ignore>user|duration:N</ignore> 拉黑目标用户，<ignore>all|duration:N</ignore> 拉黑所有用户，<ignore>none</ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。")
+    @register.tag(name="ignore", description="拉黑用户：屏蔽后该用户/会话的所有消息不再进入（含戳一戳/at/关键词/引用/刷屏）。输出 <ignore>user|duration:N</ignore> 拉黑目标用户，<ignore>all|duration:N</ignore> 拉黑所有用户，<ignore>none</ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。", parent=None)
     async def handle_ignore(self, value: str, **kwargs) -> list:
         return self._apply_ignore_tag("all", value)
 
@@ -847,11 +1041,26 @@ class DebouncePlugin(BasePlugin):
             sid = str(event.session.sid)
         except Exception:
             sid = str(getattr(event, "sid", ""))
+        if action not in ("block", "unblock", "list"):
+            return f"未知 action: {action}"
+        if block_type not in ("poke", "all"):
+            return "block_type 仅支持 poke / all"
+        if target_type not in ("user", "session", "all"):
+            return f"未知 target_type: {target_type}"
         if action == "list":
             return self.enhance.harass.list_ignored(sid)
         if action == "unblock":
             if target_type == "all":
                 return "请指定要解除的用户或会话"
+            if target_type == "session":
+                h = self.enhance.harass
+                kinds = h.KINDS if block_type == "all" else (block_type,)
+                n = h.unblock_count(sid, "*", kinds)
+                result = f"已解除会话 {sid} 的屏蔽（{n} 条）" if n else "未找到该会话的屏蔽"
+                logger.info(f"[Enhance] 解除屏蔽(工具): session {sid} {block_type} → {result}")
+                return result
+            if not str(target_id or "").strip():
+                return "请提供 target_id"
             result = self.enhance.harass.unblock(sid, target_id, block_type)
             logger.info(f"[Enhance] 解除屏蔽(工具): {target_type} {target_id} {block_type} → {result}")
             return result
@@ -864,6 +1073,8 @@ class DebouncePlugin(BasePlugin):
             result = self.enhance.harass.apply_ignore(sid, "*", block_type, duration)
             logger.info(f"[Enhance] 屏蔽(工具): session {sid} {block_type} {duration}s → {result}")
             return result
+        if not str(target_id or "").strip():
+            return "请提供 target_id"
         result = self.enhance.harass.apply_ignore(sid, target_id, block_type, duration)
         logger.info(f"[Enhance] 屏蔽(工具): user {target_id} {block_type} {duration}s → {result}")
         return result
@@ -1520,7 +1731,7 @@ class DebouncePlugin(BasePlugin):
         except Exception as e:
             logger.warning(f"[JEV] 延迟判定异常（{scene} {sid}）: {type(e).__name__}: {e}")
 
-    async def _process_media(self, chain, is_mentioned: bool, is_private: bool = False):
+    async def _process_media(self, chain, is_mentioned: bool, is_private: bool = False, sid: str = None):
         """处理消息链中的图片、动画表情、合并转发消息和语音。
 
         v1.7.8 变更（复读兼容 + 官方格式对齐，与 media_recognize v2.3.2 配套）：
@@ -1529,7 +1740,7 @@ class DebouncePlugin(BasePlugin):
         _media_skip 表达，media_recognize stage1 预置 caption="" 阻止框架自动 VLM。
         原生多模态模式："仅唤醒识别"同样生效——唤醒图片保留直传（LLM 直接看图），
         非唤醒图片替换 [Image attached] 占位拦直传；Sticker 永不占位（复读优先）。"""
-        if self.media_recognizer._native_mode():
+        if self.media_recognizer._native_mode(sid):
             # 原生多模态："仅唤醒识别"同样生效——唤醒消息图片保留直传（LLM 直接看图，
             # 这是 native 的"识别"形态）；非唤醒图片替换为 [Image attached] 占位
             # （拦直传省 token，LLM 仍知道有图）。
@@ -1577,7 +1788,7 @@ class DebouncePlugin(BasePlugin):
                 elif isinstance(elem, Record):
                     await self._process_record(elem, chain, i, is_mentioned, is_private)
                 elif isinstance(elem, Reply) and elem.chain:
-                    await self._process_media(elem.chain, is_mentioned, is_private)
+                    await self._process_media(elem.chain, is_mentioned, is_private, sid=sid)
             return
 
         for i, elem in enumerate(chain.message_list):
@@ -1604,7 +1815,7 @@ class DebouncePlugin(BasePlugin):
             elif isinstance(elem, Record):
                 await self._process_record(elem, chain, i, is_mentioned, is_private)
             elif isinstance(elem, Reply) and elem.chain:
-                await self._process_media(elem.chain, is_mentioned, is_private)
+                await self._process_media(elem.chain, is_mentioned, is_private, sid=sid)
 
     async def _process_record(self, elem, chain, i: int, is_mentioned: bool, is_private: bool):
         """语音处理（_process_media 与原生多模态路径共用）：长语音限长 + STT 策略 + 占位。"""
@@ -1649,7 +1860,7 @@ class DebouncePlugin(BasePlugin):
         else:
             chain.message_list[i] = Text("[语音]")
 
-    def _limit_media_count(self, chain, max_count: int):
+    def _limit_media_count(self, chain, max_count: int, sid: str = None):
         """单条消息媒体数量限制：超出部分不识别（省 VLM/token），元素保留 → 复读不受影响。
 
         - vlm 模式：超限 Image/Sticker 标记 _media_skip（官方空占位 [Image , file_path: ...] / [Sticker ]）
@@ -1659,7 +1870,7 @@ class DebouncePlugin(BasePlugin):
         media_indices = [i for i, e in enumerate(chain.message_list) if isinstance(e, (Image, Sticker))]
         if len(media_indices) <= max_count:
             return
-        if self.media_recognizer._native_mode():
+        if self.media_recognizer._native_mode(sid):
             # native：超限 Image 默认替换为占位拦直传；但按需图片工具开启时
             # 保留元素并打 _media_skip，交给 read_media 读取——否则工具化配置
             # 下超限图片会永久失去源元素。Sticker 同理，且仅在
@@ -1766,6 +1977,8 @@ class DebouncePlugin(BasePlugin):
             pass
 
         # === 拉黑拦截：被屏蔽的用户/会话消息完全不进 LLM（不 buffer/flush/不触发） ===
+        _sid = str(getattr(getattr(event, "session", None), "sid", "") or "")
+        _uid = str(event.message.sender.user_id) if getattr(event.message, "sender", None) else "unknown"
         try:
             _sid = event.session.sid
             _uid = str(event.message.sender.user_id) if event.message.sender else "unknown"
@@ -1799,19 +2012,23 @@ class DebouncePlugin(BasePlugin):
             event._wake_source = "at"
 
         sid = event.session.sid
+        try:
+            await self.media_recognizer._warm_caps_cache(sid)
+        except Exception:
+            pass
 
         if event.is_group_message():
             is_mentioned = event.is_mentioned
-            await self._process_media(event.message.chain, is_mentioned, is_private=False)
+            await self._process_media(event.message.chain, is_mentioned, is_private=False, sid=sid)
             if not is_mentioned and not self.image_recognition_only_on_mention:
-                self._limit_media_count(event.message.chain, self.max_images_per_message)
+                self._limit_media_count(event.message.chain, self.max_images_per_message, sid=sid)
             elif is_mentioned and self.max_images_per_message_mentioned > 0:
                 # 唤醒消息：仅当配置了唤醒上限（>0）才截断，超限图片 _media_skip 占位省 token
-                self._limit_media_count(event.message.chain, self.max_images_per_message_mentioned)
+                self._limit_media_count(event.message.chain, self.max_images_per_message_mentioned, sid=sid)
         else:
             # 私聊
             is_mentioned = event.is_mentioned
-            await self._process_media(event.message.chain, is_mentioned, is_private=True)
+            await self._process_media(event.message.chain, is_mentioned, is_private=True, sid=sid)
             # 私聊中不需要限制图片数量（因为一对一）
 
         # === 聊天增强引擎：存在感记录 + 骚扰检测 + 休眠判定 ===
@@ -1834,9 +2051,9 @@ class DebouncePlugin(BasePlugin):
                 # 媒体跑 VLM/STT —— 消息最终不触发 LLM，识别成本全部白付（VLM 泄露）。
                 # 这里按「未唤醒」口径重新处理一遍媒体链，与上面的非唤醒路径保持完全一致。
                 try:
-                    await self._process_media(event.message.chain, False, is_private=is_dm)
+                    await self._process_media(event.message.chain, False, is_private=is_dm, sid=sid)
                     if not is_dm and not self.image_recognition_only_on_mention:
-                        self._limit_media_count(event.message.chain, self.max_images_per_message)
+                        self._limit_media_count(event.message.chain, self.max_images_per_message, sid=sid)
                 except Exception as e:
                     logger.warning(f"[Debounce] 评分降级后回补媒体标记失败（可能多跑一次 VLM）: {e}")
 
@@ -1875,12 +2092,16 @@ class DebouncePlugin(BasePlugin):
                     # 批次计数 +1，满即推检查
                     self.batch_count[sid] = self.batch_count.get(sid, 0) + 1
                     if self.max_buffer_messages > 0 and self.batch_count[sid] >= self.max_buffer_messages:
-                        self._adaptive_direct_flush(sid, event, "count")
-                        event.flush()
-                        # 批次已满即推，清理批次状态（下一批从 0 开始）
-                        self.batch_started.pop(sid, None)
-                        self.batch_count.pop(sid, None)
-                        return
+                        if self._turn_gate_blocks(sid):
+                            # 3.5.1+：本轮未结束，留在缓冲等轮次结束一起推送
+                            self.merge_scheduler.gate_force(sid)
+                        else:
+                            self._adaptive_direct_flush(sid, event, "count")
+                            event.flush()
+                            # 批次已满即推，清理批次状态（下一批从 0 开始）
+                            self.batch_started.pop(sid, None)
+                            self.batch_count.pop(sid, None)
+                            return
                 # 顺延重置已移至 on_buffered（Fix 1：以「消息真正进缓冲」为唯一武装/重置点）。
                 # 无唤醒来历的非唤醒消息不启动顺延/flush 的保险丝语义不变：
                 # on_buffered 里 batch_started 为假即直接返回。
@@ -1925,8 +2146,16 @@ class DebouncePlugin(BasePlugin):
                             logger.info("[Chat] Triggered proactive chat")
                             # 本条会被立即推出（连同它的媒体）→ 补预取标记（stage1 末尾调度）
                             event.message._batch_entered = True
-                            self._adaptive_direct_flush(sid, event, "proactive")
-                            event.flush()
+                            if self._turn_gate_blocks(sid):
+                                # 3.5.1+：本轮未结束，主动触发也并入下一批。
+                                # 批次已开启时本消息已在上面计过 batch_count，不再打
+                                # _wake_pending（否则 on_buffered 会重复 +1）。
+                                if not self.batch_started.get(sid, False):
+                                    event.message._wake_pending = True
+                                self.merge_scheduler.gate_force(sid)
+                            else:
+                                self._adaptive_direct_flush(sid, event, "proactive")
+                                event.flush()
                     elif self.jev_enabled and self._jev_mode_has(self.jev_proactive_mode, "boost"):
                         # JEV 补触发（后台）：机械未命中时给一次语义补判，reply 才 flush
                         self._jev_spawn(
@@ -2025,9 +2254,96 @@ class DebouncePlugin(BasePlugin):
         uid = self._merge_anchor_uid.get(sid) or None
         return self.adaptive_merge.timing(sid, first, last, uid, now)
 
+    def _turn_gate_blocks(self, sid: str) -> bool:
+        try:
+            return self.merge_scheduler.gate_blocks(sid)
+        except Exception:
+            return False
+
+    def _ensure_debounce_waiter(self, sid: str) -> None:
+        """确保该会话有 debounce 任务在等（闸门释放后由它统一 flush）。"""
+        try:
+            if sid not in self.session_events:
+                self.session_events[sid] = asyncio.Event()
+            task = self.session_tasks.get(sid)
+            if task is None or task.done():
+                self.session_tasks[sid] = asyncio.create_task(self._debounce_loop(sid))
+            self.session_events[sid].set()
+        except Exception:
+            logger.exception(f"[Debounce] 武装闸门等待任务失败: {sid}")
+
+    def _on_turn_finished(self, event) -> None:
+        """3.5.1+ 轮次结束：释放闸门，把缓冲里的积压消息合并成下一批。"""
+        try:
+            if not self.merge_scheduler.gate_enabled:
+                return
+            sid = event.session.sid
+            eid = getattr(event, "event_id", None)
+            if not self.merge_scheduler.gate_note_turn_end(sid, eid):
+                return
+            self._schedule_after_turn(sid)
+        except Exception:
+            logger.exception("[Debounce] 轮次结束处理失败")
+
+    def _schedule_after_turn(self, sid: str) -> None:
+        try:
+            buf_len = self.ctx.message_processor.get_session_buffer_length(sid)
+        except Exception:
+            buf_len = 0
+        if buf_len <= 0:
+            self.batch_started.pop(sid, None)
+            self.batch_count.pop(sid, None)
+            self._adaptive_clear_batch(sid)
+            self.merge_scheduler.gate_drop_force(sid)
+            return
+        force = self.merge_scheduler.gate_take_force(sid)
+        if not force and self.batch_started.get(sid, False):
+            try:
+                soft = self.merge_scheduler._short_merge_max_allowed()
+            except Exception:
+                soft = self.max_buffer_messages
+            if soft < 0:
+                soft = self.max_buffer_messages
+            if soft > 0 and buf_len <= soft:
+                force = True
+            else:
+                try:
+                    window = self._current_merge_window(sid)
+                    last = self._merge_last_at.get(sid)
+                    if last is None or (time.monotonic() - last) >= window:
+                        force = True
+                except Exception:
+                    force = True
+        if force:
+            self.merge_scheduler.gate_force(sid)
+        self._ensure_debounce_waiter(sid)
+
+    async def _flush_gate_limited(self, sid: str) -> bool:
+        pred = self.merge_scheduler.gate_flush_filter()
+        if pred is None:
+            return await self.ctx.flush_session_messages(sid)
+        return await self.ctx.flush_session_messages(sid, filter_fn=pred)
+
     async def _flush_buffer(self, sid: str, reason: str = "external"):
+        if self._turn_gate_blocks(sid):
+            self.merge_scheduler.gate_force(sid)
+            self._ensure_debounce_waiter(sid)
+            if self._merge_debug:
+                logger.info(f"[Debounce] 轮次进行中，暂缓 flush session={sid}（{reason}）")
+            return False
         self._adaptive_note_flush(sid, reason)
-        return await self.ctx.flush_session_messages(sid)
+        self.merge_scheduler.gate_note_flush_pending(sid)
+        try:
+            if self.merge_scheduler.gate_enabled:
+                ok = await self._flush_gate_limited(sid)
+            else:
+                ok = await self.ctx.flush_session_messages(sid)
+        except Exception:
+            self.merge_scheduler.gate_abort_flush(sid)
+            raise
+        if not ok:
+            self.merge_scheduler.gate_abort_flush(sid)
+        return ok
 
     def _warmup_context_media(self, sid: str, event) -> None:
         """起批时把缓冲里「前文」的媒体丢进预取池（它们会随本批一起送进 LLM）。
@@ -2077,13 +2393,17 @@ class DebouncePlugin(BasePlugin):
                     self.batch_count[sid] = self.batch_count.get(sid, 0) + 1
                 if self.max_buffer_messages > 0 and self.batch_count[sid] >= self.max_buffer_messages:
                     self._adaptive_touch_batch(sid, latest_uid, now)
-                    self.batch_started.pop(sid, None)
-                    self.batch_count.pop(sid, None)
-                    try:
-                        await self._flush_buffer(sid, "count")
-                    except Exception:
-                        logger.exception(f"[Debounce] Error flushing session {sid}")
-                    return
+                    if self._turn_gate_blocks(sid):
+                        # 3.5.1+：本轮未结束，消息留在缓冲；保持批次状态等闸门释放
+                        self.merge_scheduler.gate_force(sid)
+                    else:
+                        self.batch_started.pop(sid, None)
+                        self.batch_count.pop(sid, None)
+                        try:
+                            await self._flush_buffer(sid, "count")
+                        except Exception:
+                            logger.exception(f"[Debounce] Error flushing session {sid}")
+                        return
             if not self.batch_started.get(sid, False):
                 return
             self._adaptive_touch_batch(sid, latest_uid, now)
@@ -2099,40 +2419,80 @@ class DebouncePlugin(BasePlugin):
         event = self.session_events[sid]
         try:
             while True:
-                await event.wait()
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=600.0)
+                except asyncio.TimeoutError:
+                    # 空闲 10 分钟且无待处理批次 → 退出并释放每会话任务
+                    if not self.batch_started.get(sid, False):
+                        break
+                    try:
+                        _bl = self.ctx.message_processor.get_session_buffer_length(sid)
+                    except Exception:
+                        _bl = 0
+                    if _bl <= 0:
+                        self.batch_started.pop(sid, None)
+                        self.batch_count.pop(sid, None)
+                        self._adaptive_clear_batch(sid)
+                        break
+                    continue
                 event.clear()
                 flush_reason = "fixed"
-                if self.merge_window_seconds != 0:
-                    # deadline 由 on_buffered 在消息落地后更新；配置或学习变化只在
-                    # 唤醒/原截止点重算，不需要轮询，也不会把唤醒误当成新消息。
-                    while True:
-                        now = time.monotonic()
-                        deadline, flush_reason, window = self._adaptive_deadline(sid, now)
+                forced = False
+                while True:
+                    # 3.5.1+ 轮次闸门：本轮未结束前不 flush 新批次，消息留在缓冲；
+                    # 轮次结束由 _on_turn_finished 置 force 并唤醒本任务。
+                    # ⚠ 必须先判闸门再取 force：闸门未开时保留 force 等待（否则
+                    # _flush_buffer 被拦时重设 force + 唤醒事件会造成紧密自旋）。
+                    if self._turn_gate_blocks(sid):
                         if self._merge_debug:
-                            logger.info(f"[Debounce] 等待 session={sid}, 窗口={window:.2f}s, 原因={flush_reason}")
-                        if self.max_buffer_messages > 0 and self.batch_count.get(sid, 0) >= self.max_buffer_messages:
-                            flush_reason = "count"
-                            break
-                        remaining = deadline - now
-                        if remaining <= 0:
-                            break
+                            logger.info(f"[Debounce] 轮次进行中，等待闸门 session={sid}")
+                        rem = self.merge_scheduler.gate_remaining(sid)
+                        _wait = rem if rem > 0 else 1.0   # stall=0(关闭兜底) 时按 1s 复查
                         try:
-                            await asyncio.wait_for(event.wait(), timeout=remaining)
+                            # 最多睡 1s 再复查：批次若在钩子链后段被其它插件 stop，
+                            # gate_blocks 会尽快察觉并释放，不必等 stall 超时
+                            await asyncio.wait_for(event.wait(), timeout=min(max(0.05, _wait), 1.0))
                         except asyncio.TimeoutError:
                             pass
-                        if event.is_set():
-                            event.clear()
-                            if self._merge_debug:
-                                logger.info(f"[Debounce] 顺延重置 session={sid}")
-                            continue
-                        # 原截止点再读一次当前配置：调大可避免误 flush；调小在无
-                        # configChanged 事件时最迟等到旧截止点，下一条消息会立即重算。
-                        if self._adaptive_deadline(sid, time.monotonic())[0] > time.monotonic():
-                            continue
+                        event.clear()
+                        continue
+                    if self.merge_scheduler.gate_take_force(sid):
+                        forced = True
+                        flush_reason = "turn_end"
                         break
-                else:
-                    # 0 = 不启用顺延，固定间隔 flush（框架原行为），但读取当前 WebUI 值。
-                    await asyncio.sleep(self.debounce_interval)
+                    if self.merge_window_seconds == 0:
+                        # 0 = 不启用顺延，固定间隔 flush（框架原行为），但读取当前 WebUI 值。
+                        await asyncio.sleep(self.debounce_interval)
+                        if self._turn_gate_blocks(sid):
+                            continue
+                        flush_reason = "fixed"
+                        break
+                    # deadline 由 on_buffered 在消息落地后更新；配置或学习变化只在
+                    # 唤醒/原截止点重算，不需要轮询，也不会把唤醒误当成新消息。
+                    now = time.monotonic()
+                    deadline, flush_reason, window = self._adaptive_deadline(sid, now)
+                    if self._merge_debug:
+                        logger.info(f"[Debounce] 等待 session={sid}, 窗口={window:.2f}s, 原因={flush_reason}")
+                    if self.max_buffer_messages > 0 and self.batch_count.get(sid, 0) >= self.max_buffer_messages:
+                        flush_reason = "count"
+                        break
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        pass
+                    if event.is_set():
+                        event.clear()
+                        if self._merge_debug:
+                            logger.info(f"[Debounce] 顺延重置 session={sid}")
+                        continue
+                    # 原截止点再读一次当前配置：调大可避免误 flush；调小在无
+                    # configChanged 事件时最迟等到旧截止点，下一条消息会立即重算。
+                    if self._adaptive_deadline(sid, time.monotonic())[0] > time.monotonic():
+                        continue
+                    break
                 if event.is_set() and not self.receive_unmentioned:
                     continue
                 buffer_len = self.ctx.message_processor.get_session_buffer_length(sid)
@@ -2140,20 +2500,36 @@ class DebouncePlugin(BasePlugin):
                     self.batch_started.pop(sid, None)
                     self.batch_count.pop(sid, None)
                     self._adaptive_clear_batch(sid)
+                    self.merge_scheduler.gate_drop_force(sid)
                     continue
-                if not self.batch_started.get(sid, False):
+                if not self.batch_started.get(sid, False) and not forced:
                     self._adaptive_clear_batch(sid)
                     if self._merge_debug:
                         logger.debug(f"[Debounce] 无唤醒来历批次，保留前文: {sid}")
                     continue
                 if self._merge_debug:
                     logger.info(f"[Debounce] 合并结束 session={sid}（{flush_reason}），flush {buffer_len} 条")
+                ok = False
                 try:
-                    await self._flush_buffer(sid, flush_reason)
+                    ok = await self._flush_buffer(sid, flush_reason)
                 except Exception:
                     logger.exception(f"[Debounce] Error flushing session {sid}")
+                if not ok and self._turn_gate_blocks(sid):
+                    # flush 被闸门拦下（竞态）：保留批次状态，等轮次结束再 flush
+                    continue
+                if ok and self.merge_scheduler.gate_enabled:
+                    try:
+                        remaining_len = self.ctx.message_processor.get_session_buffer_length(sid)
+                    except Exception:
+                        remaining_len = 0
+                    if remaining_len > 0 and self.batch_started.get(sid, False):
+                        # 按 max_merge_messages/token/media 上限拆批：余量留到下一轮结束
+                        self.batch_count[sid] = remaining_len
+                        self.merge_scheduler.gate_force(sid)
+                        continue
                 self.batch_started.pop(sid, None)
                 self.batch_count.pop(sid, None)
+                self._adaptive_clear_batch(sid)
         except asyncio.CancelledError:
             logger.debug(f"[Debounce] Debounce loop for session {sid} cancelled")
         finally:
@@ -2307,6 +2683,11 @@ class DebouncePlugin(BasePlugin):
                 return
             now = time.time()
             self._real_batches[eid] = now
+            try:
+                if not getattr(event, "is_subagent_stub", False):
+                    self.merge_scheduler.gate_note_batch_entered(str(event.session.sid), eid, event)
+            except Exception:
+                pass
             # 有界清理：TTL 10 分钟 + 上限 256（正常一轮几秒~几分钟，不会误清在跑的轮）
             if len(self._real_batches) > 256:
                 cutoff = now - 600
@@ -2334,7 +2715,8 @@ class DebouncePlugin(BasePlugin):
             # 判定异常时按"真实批次"处理（宁可照旧工作，也不要因为守卫把正常功能关掉）
             return True
 
-    @on.llm_response(priority=Priority.HIGH)
+    # 排在 xml_tag_fixer(HIGH) 等输出修复插件之后：存在感/空消息判定基于修复后的 XML
+    @on.llm_response(priority=Priority.HIGH - 1)
     async def on_llm_response_enhance(self, event: KiraMessageBatchEvent, resp, *_):
         # 只处理框架真实一轮的响应：第三方插件自造的桩事件（子代理等）不是主 bot 的
         # 回复，若放行会污染存在感评分
@@ -2370,6 +2752,14 @@ class DebouncePlugin(BasePlugin):
         # <ignore> 错作用到其它会话的竞态（跨会话错拉黑）。
         if sid:
             try:
+                if len(self._ignore_ctx) > 512:
+                    _now_ts = time.time()
+                    for _k, _v in list(self._ignore_ctx.items()):
+                        try:
+                            if _now_ts - _v[1] > 60:
+                                self._ignore_ctx.pop(_k, None)
+                        except Exception:
+                            self._ignore_ctx.pop(_k, None)
                 self._ignore_ctx[sid] = (getattr(event, "event_id", None), time.time())
             except Exception:
                 pass
@@ -2381,6 +2771,8 @@ class DebouncePlugin(BasePlugin):
     @on.step_result(priority=Priority.HIGH)
     async def on_queue_merge_step(self, event: KiraMessageBatchEvent, *_):
         await self.merge_scheduler.on_step_result(event)
+        if getattr(event, "is_stopped", False):
+            self._on_turn_finished(event)
 
     @on.final_result(priority=Priority.HIGH)
     async def on_queue_merge_final(self, event: KiraMessageBatchEvent, final_result=None, *_):
@@ -2390,6 +2782,20 @@ class DebouncePlugin(BasePlugin):
         阶段）**时不会派发（send_llm_text 提前 return），in-flight 只能干等 stall 超时
         （默认约 180s）；本钩子在 agent 循环之外派发，一定能到。"""
         await self.merge_scheduler.on_final_result(event, final_result)
+        self._on_turn_finished(event)
+
+    # ================= 消息发送（bot 自身发言条数检测） =================
+    # Z 版 schema 暴露了 detect_bot_speech / bot_speech_block_session 等配置，
+    # 此前缺少 @on.message_sent 钩子导致整条链路是死配置；补齐（与 S 版同口径，
+    # 失败的发送不计入 bot_speech）。
+    @on.message_sent(priority=Priority.LOW)
+    async def on_bot_message_sent(self, event, chain=None, result=None, *_):
+        try:
+            if result is not None and not bool(getattr(result, "ok", True)):
+                return
+            self.enhance.on_message_sent(event)
+        except Exception:
+            pass
 
     # ================= 并行媒体识别（转发给 ParallelMediaRecognizer） =================
     # 注意：im_message 钩子必须定义在 handle_msg 之后（同优先级按注册顺序执行），
