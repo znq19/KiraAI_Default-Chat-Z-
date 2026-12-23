@@ -611,6 +611,11 @@ class DebouncePlugin(BasePlugin):
                         en = await en
                     if not en:
                         continue
+                    if _key.lower() == "default-chat":
+                        try:
+                            self._migrate_waking_words_from(pm, _pid)
+                        except Exception as e:
+                            logger.warning(f"[Debounce] ON_LOADED 迁移唤醒词失败（跳过）: {e}")
                     await pm.set_plugin_enabled(_pid, False)
                     logger.warning(
                         f"[Debounce] ON_LOADED 互斥检查：已停用重复聊天/防骚扰插件 {_pid}"
@@ -630,6 +635,57 @@ class DebouncePlugin(BasePlugin):
                         logger.warning(f"[Enhance] ON_LOADED 互斥检查：已停用防骚扰插件 {_pid}")
                 except Exception:
                     pass
+        except Exception:
+            pass
+
+    async def _restore_default_chat_if_needed(self):
+        """停用/卸载本插件后，若没有任何其它聊天实现处于启用状态，恢复内置 default-chat，
+        避免 3.5.2 下无聊天插件时所有 IM 消息被静默 discard。热重载期间本插件仍启用 → 不恢复。
+        """
+        try:
+            pm = getattr(self.ctx, "plugin_mgr", None)
+            if pm is None:
+                return
+            try:
+                self_en = pm.is_plugin_enabled(_SELF_PLUGIN_ID)
+                if asyncio.iscoroutine(self_en):
+                    self_en = await self_en
+                if self_en:
+                    return                     # 热重载/重新初始化，不是用户停用
+            except Exception:
+                pass
+            infos = pm.list_plugins() if hasattr(pm, "list_plugins") else []
+            loaded = {str(getattr(i, "plugin_id", "") or "").lower():
+                      str(getattr(i, "plugin_id", "") or "") for i in (infos or [])}
+            for key in ("sustained-chat", "default-chat（z）",
+                        "kira-ai-plugin-noriengine-chat", "kira-ai-plugin-multi-decision"):
+                if key.lower() == _SELF_PLUGIN_ID.lower():
+                    continue
+                pid = loaded.get(key.lower())
+                if not pid:
+                    continue
+                try:
+                    en = pm.is_plugin_enabled(pid)
+                    if asyncio.iscoroutine(en):
+                        en = await en
+                    if en:
+                        return                 # 仍有其它聊天插件在接管
+                except Exception:
+                    continue
+            dc = loaded.get("default-chat")
+            if not dc:
+                return
+            try:
+                en = pm.is_plugin_enabled(dc)
+                if asyncio.iscoroutine(en):
+                    en = await en
+                if not en:
+                    await pm.set_plugin_enabled(dc, True)
+                    logger.warning(
+                        "[Debounce] 本插件已停用且无其它聊天插件接管，已自动恢复内置「默认聊天」"
+                    )
+            except Exception as e:
+                logger.warning(f"[Debounce] 恢复内置默认聊天失败: {e}")
         except Exception:
             pass
 
@@ -734,6 +790,7 @@ class DebouncePlugin(BasePlugin):
         self._jev_client = None
         # 关闭聊天增强引擎（await 等待 prune 任务退出）
         await self.enhance.shutdown()
+        await self._restore_default_chat_if_needed()
         logger.debug("[Debounce] All debounce tasks cancelled")
 
     # MP3 码率表（kbps）：MPEG1 Layer III / MPEG2&2.5 Layer III
@@ -1845,6 +1902,8 @@ class DebouncePlugin(BasePlugin):
             pass
 
         # === 拉黑拦截：被屏蔽的用户/会话消息完全不进 LLM（不 buffer/flush/不触发） ===
+        _sid = str(getattr(getattr(event, "session", None), "sid", "") or "")
+        _uid = str(event.message.sender.user_id) if getattr(event.message, "sender", None) else "unknown"
         try:
             _sid = event.session.sid
             _uid = str(event.message.sender.user_id) if event.message.sender else "unknown"
@@ -2013,8 +2072,11 @@ class DebouncePlugin(BasePlugin):
                             # 本条会被立即推出（连同它的媒体）→ 补预取标记（stage1 末尾调度）
                             event.message._batch_entered = True
                             if self._turn_gate_blocks(sid):
-                                # 3.5.1+：本轮未结束，主动触发也并入下一批
-                                event.message._wake_pending = True
+                                # 3.5.1+：本轮未结束，主动触发也并入下一批。
+                                # 批次已开启时本消息已在上面计过 batch_count，不再打
+                                # _wake_pending（否则 on_buffered 会重复 +1）。
+                                if not self.batch_started.get(sid, False):
+                                    event.message._wake_pending = True
                                 self.merge_scheduler.gate_force(sid)
                             else:
                                 self._adaptive_direct_flush(sid, event, "proactive")
@@ -2295,10 +2357,11 @@ class DebouncePlugin(BasePlugin):
                         if self._merge_debug:
                             logger.info(f"[Debounce] 轮次进行中，等待闸门 session={sid}")
                         rem = self.merge_scheduler.gate_remaining(sid)
+                        _wait = rem if rem > 0 else 1.0   # stall=0(关闭兜底) 时按 1s 复查
                         try:
                             # 最多睡 1s 再复查：批次若在钩子链后段被其它插件 stop，
                             # gate_blocks 会尽快察觉并释放，不必等 stall 超时
-                            await asyncio.wait_for(event.wait(), timeout=min(max(0.05, rem), 1.0))
+                            await asyncio.wait_for(event.wait(), timeout=min(max(0.05, _wait), 1.0))
                         except asyncio.TimeoutError:
                             pass
                         event.clear()

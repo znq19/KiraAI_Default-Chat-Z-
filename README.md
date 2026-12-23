@@ -43,8 +43,9 @@
 - **媒体 3.5.2 兼容与健壮性**
   - 3.5.2 Sticker 带 `file_path` 空占位回填、Image 多图不串图、图+语音同消息不短路漏语音、stage3 Sticker 锚点；stage2 预取等待上限/预取信号量限时/下载并发上限；`_native_mode(sid)` 消除会话级能力分叉；path 型媒体读盘移出事件循环；缓存命中刷新 count/last_seen；会话删除清理识别器侧索引；`media_timeout` 下限。
 - **其它修复与优化**
+  - 空占位按路径兜底只允许 data 目录内、常规文件、<=16MB（防路径穿越/特殊设备 DoS）；`_round_media` 按本批精确清理；`_stage1_pending` 不再静默漏登记；`_media_path` 下载限时。
   - 补齐 `@on.message_sent`（`detect_bot_speech` 配置此前不生效）；失败发送不计 bot_speech；ON_LOADED 互斥复查（default-chat / anti-harass / NoriEngine Chat / 多样决策自动停用，加载顺序无关）；自适应合并窗口剪枝节流 + LRU；骚扰查询 O(1)；通知合并异步关闭；forward_raw 内联 JSON 上限；`max_tool_loop` 动态读取。
-- 回归：新增 `tests/test_core_352_compat.py`（23 项）与 `tests/test_turn_gate.py`（3 项）；真实 3.5.2 验证队列合并/拆批/Midflight 协同/市场插件 63/63 功能矩阵通过。
+- 回归：新增 `tests/test_core_352_compat.py`（26 项，含 file_path 安全白名单）与 `tests/test_turn_gate.py`（4 项）；真实 3.5.2 验证队列合并/拆批/Midflight 协同/市场插件 62/63 完整退出（kira_daily_report 场景 LLM=1，仅沙箱 Playwright Node 停止超时）。
 - 版本 1.11.8 → 1.12.0
 
 ### v1.11.8
