@@ -45,6 +45,7 @@
 - **其它修复与优化**
   - 空占位按路径兜底只允许 data 目录内、常规文件、<=16MB（防路径穿越/特殊设备 DoS）；`_round_media` 按本批精确清理；`_stage1_pending` 不再静默漏登记；`_media_path` 下载限时。
   - 补齐 `@on.message_sent`（`detect_bot_speech` 配置此前不生效）；失败发送不计 bot_speech；ON_LOADED 互斥复查（default-chat / anti-harass / NoriEngine Chat / 多样决策自动停用，加载顺序无关）；自适应合并窗口剪枝节流 + LRU；骚扰查询 O(1)；通知合并异步关闭；forward_raw 内联 JSON 上限；`max_tool_loop` 动态读取。
+- 互操作修正：`ignore` / `wake_extend` / `poke_ignore` 标签改注册为 root（仍兼容 `<msg>` 内使用），模型按 README/提示词输出根级控制标签时也能正常执行；`on_llm_response` 排在 `xml_tag_fixer` 之后，空消息/停止词判定基于修复后的 XML；与 Midflight 1.5.0 的工具边界注入、停止词、幽灵清扫全路径实机联调通过。
 - 回归：新增 `tests/test_core_352_compat.py`（26 项，含 file_path 安全白名单）与 `tests/test_turn_gate.py`（4 项）；真实 3.5.2 验证队列合并/拆批/Midflight 协同/市场插件 62/63 完整退出（kira_daily_report 场景 LLM=1，仅沙箱 Playwright Node 停止超时）。
 - 版本 1.11.8 → 1.12.0
 
