@@ -2735,6 +2735,14 @@ class DebouncePlugin(BasePlugin):
         # <ignore> 错作用到其它会话的竞态（跨会话错拉黑）。
         if sid:
             try:
+                if len(self._ignore_ctx) > 512:
+                    _now_ts = time.time()
+                    for _k, _v in list(self._ignore_ctx.items()):
+                        try:
+                            if _now_ts - _v[1] > 60:
+                                self._ignore_ctx.pop(_k, None)
+                        except Exception:
+                            self._ignore_ctx.pop(_k, None)
                 self._ignore_ctx[sid] = (getattr(event, "event_id", None), time.time())
             except Exception:
                 pass
