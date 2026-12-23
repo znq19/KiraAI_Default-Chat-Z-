@@ -1,4 +1,4 @@
-# KiraAI_Default-Chat-Z- 默认消息处理插件优化版 v1.11.8
+# KiraAI_Default-Chat-Z- 默认消息处理插件优化版 v1.12.0
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_Default-Chat-Z-)
 
@@ -33,6 +33,19 @@
 
 <details>
 <summary>更新日志</summary>
+
+### v1.12.0
+
+- **适配 KiraAI v3.5.1+（PR #540 同会话轮次串行）：队列合并改走消息缓冲层轮次闸门**
+  - 背景：3.5.1 起 `DefaultIMWorkflow.handle_batch_event` 用 per-session 锁包住整个批次管线，后续批次要等上一轮结束才进入 `ON_IM_BATCH_MESSAGE`，旧版并发 pending 队列合并永不触发（实测 3 个积压批次从 2 次 LLM 请求退化为 4 次）。
+  - 修法：新增 `TurnGate`（自动探测 3.5.1+；旧框架保持原 queue_merge 路径），轮次未结束时不 flush 新批次、消息留在 `SessionBuffer`，轮次结束一次性 flush 合并；支持 `max_merge_messages` / `max_merge_est_tokens` / `media_preprocess_max_batches` 拆批与余量续推。与 Midflight 工具边界注入协同，消息留在缓冲可被 Midflight 直接 drain，不产生额外 LLM 请求。
+  - 同时修复：`BufferedMsgShim` 缺 `supported_elements`（3.5.2 flush AttributeError/丢消息）、批次被其它插件 stop 后闸门快速释放、tick 异常退出等健壮性问题。
+- **媒体 3.5.2 兼容与健壮性**
+  - 3.5.2 Sticker 带 `file_path` 空占位回填、Image 多图不串图、图+语音同消息不短路漏语音、stage3 Sticker 锚点；stage2 预取等待上限/预取信号量限时/下载并发上限；`_native_mode(sid)` 消除会话级能力分叉；path 型媒体读盘移出事件循环；缓存命中刷新 count/last_seen；会话删除清理识别器侧索引；`media_timeout` 下限。
+- **其它修复与优化**
+  - 补齐 `@on.message_sent`（`detect_bot_speech` 配置此前不生效）；失败发送不计 bot_speech；ON_LOADED 互斥复查（default-chat / anti-harass / NoriEngine Chat / 多样决策自动停用，加载顺序无关）；自适应合并窗口剪枝节流 + LRU；骚扰查询 O(1)；通知合并异步关闭；forward_raw 内联 JSON 上限；`max_tool_loop` 动态读取。
+- 回归：新增 `tests/test_core_352_compat.py`（23 项）与 `tests/test_turn_gate.py`（3 项）；真实 3.5.2 验证队列合并/拆批/Midflight 协同/市场插件 63/63 功能矩阵通过。
+- 版本 1.11.8 → 1.12.0
 
 ### v1.11.8
 
