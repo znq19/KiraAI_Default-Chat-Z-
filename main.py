@@ -33,13 +33,21 @@ from core.chat.message_utils import KiraMessageEvent, KiraMessageBatchEvent
 from core.provider import LLMRequest
 from core.chat.message_elements import Text, Image, Reply, Sticker, Forward, Record
 from adaptive_merge import AdaptiveMergePolicy
-from queue_merge import BatchMergeScheduler
+from queue_merge import BatchMergeScheduler, restore_messages_to_buffer
 from media_recognize import ParallelMediaRecognizer
 from chat_enhance import ChatEnhanceEngine, _safe_int, _safe_float
 import jev as _jev_mod
 
 
 _SELF_PLUGIN_ID = "default-chat（z）"
+
+
+def _on_batch_received(priority=Priority.HIGH):
+    """3.5.5+ 的 @on.im_batch_received；旧框架没有该钩子时退化为无注册。"""
+    deco = getattr(on, "im_batch_received", None)
+    if deco is None:
+        return lambda func: func
+    return deco(priority=priority)
 
 
 def _safe_display_name(value) -> str:
@@ -2669,6 +2677,50 @@ class DebouncePlugin(BasePlugin):
                 break
 
     # ================= 队列合并 / 积压处理（转发给 BatchMergeScheduler） =================
+
+    @_on_batch_received(priority=Priority.HIGH)
+    async def on_batch_received(self, event: KiraMessageBatchEvent, *_):
+        """3.5.5+：批次进入会话锁之前先过闸门（积压合并前移到锁外）。"""
+        try:
+            if not self.merge_scheduler.gate_enabled:
+                return
+            if not isinstance(event, KiraMessageBatchEvent):
+                return
+            if getattr(event, "is_stopped", False):
+                return
+            extra = getattr(event, "extra", None) or {}
+            if (extra.get("_qm_self") or extra.get("merger_handoff")
+                    or extra.get("_subagent_stub")
+                    or getattr(event, "is_subagent_stub", False)):
+                return
+            sid = str(getattr(getattr(event, "session", None), "sid", "") or "")
+            if not sid:
+                return
+            active = self.merge_scheduler.gate_active_event_id(sid)
+            if active is None:
+                self.merge_scheduler.gate_note_batch_entered(sid, event.event_id, event)
+                return
+            if active == "":
+                self.merge_scheduler.gate_note_batch_entered(sid, event.event_id, event)
+                return
+            if active == event.event_id:
+                return
+            msgs = list(getattr(event, "messages", None) or [])
+            if not msgs:
+                event.stop()
+                return
+            n = restore_messages_to_buffer(self.ctx, sid, msgs, event)
+            event.stop()
+            if not self.batch_started.get(sid):
+                self.batch_started[sid] = True
+                self.batch_count[sid] = len(msgs)
+                self._merge_last_at.setdefault(sid, time.monotonic())
+            self._ensure_debounce_waiter(sid)
+            logger.info(
+                f"[QueueMerge] 闸门活跃，锁外拦截批次 {getattr(event, 'event_id', '')}"
+                f"（{n} 条还原缓冲等待合并）")
+        except Exception:
+            logger.exception("[QueueMerge] on_batch_received 处理异常")
 
     @on.im_batch_message(priority=Priority.HIGH)
     async def on_queue_merge_batch(self, event: KiraMessageBatchEvent, *_):

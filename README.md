@@ -34,6 +34,13 @@
 <details>
 <summary>更新日志</summary>
 
+### v1.12.2
+
+- **适配 KiraAI v3.5.5 `on.im_batch_received`（批次进入会话锁前）**：新增特性探测的早期钩子（旧框架无该钩子时零注册）。空闲批次先预约轮次闸门，避免同会话并发批次绕过合并；轮次进行中若有其它插件在锁外直接 flush/trigger 的批次，在 received 阶段 `stop()` 并把原始消息按序还原回 `SessionBuffer`，等本轮结束统一合并（原型：外部 flush 场景 3 次 LLM 请求 → 2 次）。
+- **修复 Windows 持久化 `PermissionError` 与任务异常刷屏**：`media_access` 原子写增加进程内锁、唯一临时名与 `os.replace` 重试（WinError 5/32/33 指数退避），`_persist_message` 同时登记 forward id 防并发写同一文件；后台任务 done 回调取走异常并 warning。
+- **修复 3.5.5 native 占位符懒加载**：`[Image attached, file_path: ...]` / `[Sticker attached, file_path: ...]` 可正确替换为可读取 ID；同时修复同消息多张惰性图互相覆盖的问题。
+- 版本 1.12.1 → 1.12.2
+
 ### v1.12.1
 
 - **修复：开启「顺延调试日志」后，轮次闸门等待日志每秒刷屏**
