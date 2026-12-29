@@ -1,4 +1,4 @@
-# KiraAI_Default-Chat-Z- 默认消息处理插件优化版 v1.12.1
+# KiraAI_Default-Chat-Z- 默认消息处理插件优化版 v1.12.3
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_Default-Chat-Z-)
 
@@ -34,7 +34,15 @@
 <details>
 <summary>更新日志</summary>
 
-### v1.12.2
+### v1.12.3
+
+- **防骚扰 / 休眠通知不再成为额外唤醒**：移除通知合并的短窗口 `publish_notice(is_mentioned=True)` 兜底；所有通知只随已存在的真实 LLM 请求注入 `req.user_prompt`（`persist=False, render_template=False`），不产生 IM 事件、不占批次消息条数、不落库、不出现在 QQ。
+- **通知按批次“搭车”**：每条通知绑定触发消息 key（`message_id`，无 id 时用对象身份），仅当当前 flush 批次仍包含触发消息时才注入，否则丢弃；`user_msgs` / `session_msgs` 在阈值触发时收集窗口内消息 key，不再跨很久之后的请求带旧通知。
+- **`wake_notice` 批次绑定**：起夜命中只登记 pending wake 与 `wake_notice(trigger=唤醒消息)`，真实批次到达 `on_llm_request` 时才提交 awake 维持期；未搭车则丢弃 pending，不留假 awake。`wake_extend` / `note_reply` 保持静默续窗，无额外续窗通知。
+- **会话状态通知**：`bot_speech` 等无触发消息的通知使用 5 分钟短 TTL，仍不唤醒；pending 上限 32/会话、过期清理；注入失败按原对象回队保留触发 key；`ensure_notice` 低位复核保留。
+- 版本 1.12.2 → 1.12.3
+
+### v1.12.3
 
 - **适配 KiraAI v3.5.5 `on.im_batch_received`（批次进入会话锁前）**：新增特性探测的早期钩子（旧框架无该钩子时零注册）。空闲批次先预约轮次闸门，避免同会话并发批次绕过合并；轮次进行中若有其它插件在锁外直接 flush/trigger 的批次，在 received 阶段 `stop()` 并把原始消息按序还原回 `SessionBuffer`，等本轮结束统一合并（原型：外部 flush 场景 3 次 LLM 请求 → 2 次）。
 - **修复 Windows 持久化 `PermissionError` 与任务异常刷屏**：`media_access` 原子写增加进程内锁、唯一临时名与 `os.replace` 重试（WinError 5/32/33 指数退避），`_persist_message` 同时登记 forward id 防并发写同一文件；后台任务 done 回调取走异常并 warning。
@@ -89,7 +97,7 @@
 
 - **通知注入改道**：合并通知（poke/at/keyword/reply/额外信号/休眠唤醒）不再拼进 `chat_env` 的 Jinja 模板源码，改为 `req.user_prompt.insert(0, Prompt(..., name="enhance_notice", render_template=False, persist=False))`，随最新用户消息送达；落点＝`<system_reminder>` 之后、用户正文之前。
 - **为什么**：① `chat_env` 是 `render_template=True`，拼字符串等于把通知当模板源码——3.x 的 StrictUndefined 下，通知里出现 `{{ }}`/`{%`/`{#` 会直接抛错让整次请求失败（实测复现；2.x 用 str.format + try/except，只会去转义不会崩）；② `dynamic_prompt_position=system` 时改 `chat_env` 就是改系统提示词，改到哪断到哪；③ 不再依赖第三方插件对 `chat_env` 的处理顺序（例如媒体提示是否已把它扁平化）。
-- **不变**：通知文案、触发阈值、合并与短窗口 `publish_notice` 兜底、`persist=False` 不落库，全部保持原样；实测 10 个核心（2.29.6 / 2.34.8 / 3.0.0 / 3.0.1 / 3.1.2 / 3.2.0 / 3.3.0 / 3.4.0 / 3.4.1 / 3.4.2）装配后 system 提示词逐字节不变。
+- **不变**：通知文案、触发阈值、合并、`persist=False` 不落库，全部保持原样（短窗口 publish 兜底已移除）；实测 10 个核心（2.29.6 / 2.34.8 / 3.0.0 / 3.0.1 / 3.1.2 / 3.2.0 / 3.3.0 / 3.4.0 / 3.4.1 / 3.4.2）装配后 system 提示词逐字节不变。
 - **新增**：`tests/test_notice_injection_contract.py`（10 项契约断言：Prompt 签名、通知进入最后一条 user 消息、system 不变、不落库、含 `{{ }}` 不抛错），无核心路径时自动 SKIP；宿主新增 `@on.llm_request(priority=-90)` 低位复核，防 KSM/CC 重建 `user_prompt` 后通知丢失。
 - 版本 1.11.5 → 1.11.6
 
